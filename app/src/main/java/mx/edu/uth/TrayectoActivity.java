@@ -1,11 +1,13 @@
 package mx.edu.uth;
 
 import android.Manifest;
-import android.annotation.SuppressLint;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.location.Location;
+import android.os.Build;
 import android.os.Bundle;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -18,62 +20,74 @@ import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
-import com.google.android.gms.location.FusedLocationProviderClient;
-import com.google.android.gms.location.LocationCallback;
-import com.google.android.gms.location.LocationRequest;
-import com.google.android.gms.location.LocationResult;
-import com.google.android.gms.location.LocationServices;
-import com.google.android.gms.location.Priority;
-
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
-import mx.edu.uth.ws.WebApiAdapter;
-
-import retrofit2.Call;
-import retrofit2.Callback;
-import retrofit2.Response;
+import mx.edu.uth.ws.CapturaService;
 
 public class TrayectoActivity extends AppCompatActivity {
-    private static final long INTERVALO_MS = 10000;
 
     private EditText etTrayecto;
     private Button btnCaptura;
-    private Button btnPausar; // PAUSA
+    private Button btnPausar;
 
     private Chronometer chronometerTiempo;
     private TextView tvDistancia;
-    private float distanciaTotalMetros = 0f;
-    private Location ultimaUbicacion = null;
-
-    private LocationRequest locationRequest;
-    private LocationCallback locationCallback;
-    private boolean capturando = false;
-    private boolean pausado = false; // PAUSA
-    private long tiempoPausado = 0; // PAUSA
-    private int puntosEnviados = 0;
-
     private TextView tvUltimaCoordenada;
     private TextView tvEstado;
 
-    private FusedLocationProviderClient clienteUbicacion;
+    private boolean capturando = false;
+    private boolean pausado = false;
+    private long tiempoPausado = 0;
 
     private String usuario;
     private String trayecto;
 
+    private final BroadcastReceiver capturaReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && CapturaService.ACTION_ACTUALIZACION_CAPTURA.equals(intent.getAction())) {
+                double latitud = intent.getDoubleExtra("latitud", 0);
+                double longitud = intent.getDoubleExtra("longitud", 0);
+                int puntos = intent.getIntExtra("puntosEnviados", 0);
+                float distancia = intent.getFloatExtra("distanciaMetros", 0f);
+                boolean exito = intent.getBooleanExtra("exito", true);
+
+                tvUltimaCoordenada.setText(String.format(Locale.US, "Última: %.7f, %.7f", latitud, longitud));
+
+                if (distancia < 1000) {
+                    tvDistancia.setText(String.format(Locale.US, "Distancia: %.0f m", distancia));
+                } else {
+                    tvDistancia.setText(String.format(Locale.US, "Distancia: %.2f km", distancia / 1000f));
+                }
+
+                if (exito) {
+                    tvEstado.setText("Capturando... puntos enviados: " + puntos);
+                } else {
+                    tvEstado.setText("Sin conexión o error al guardar (" + puntos + " puntos)");
+                }
+            }
+        }
+    };
+
     private final ActivityResultLauncher<String[]> permisosLauncher =
-            registerForActivityResult(new ActivityResultContracts.
-                            RequestMultiplePermissions(),
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(),
                     resultado -> {
-                        Boolean finaccess = resultado.get(Manifest.permission.ACCESS_FINE_LOCATION);
-                        if (Boolean.TRUE.equals(finaccess)) {
+                        Boolean fineAccess = resultado.get(Manifest.permission.ACCESS_FINE_LOCATION);
+                        Boolean postNotifications = true;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            postNotifications = resultado.get(Manifest.permission.POST_NOTIFICATIONS);
+                        }
+
+                        if (Boolean.TRUE.equals(fineAccess) && Boolean.TRUE.equals(postNotifications)) {
                             iniciarCaptura();
                         } else {
                             Toast.makeText(this,
-                                    "Se necesita el permiso de ubicación",
+                                    "Se requieren los permisos de ubicación y notificaciones",
                                     Toast.LENGTH_LONG).show();
                         }
                     }
@@ -87,10 +101,9 @@ public class TrayectoActivity extends AppCompatActivity {
 
         etTrayecto = findViewById(R.id.etTrayecto);
         btnCaptura = findViewById(R.id.btnCaptura);
-        btnPausar = findViewById(R.id.btnPausar); // PAUSA
+        btnPausar = findViewById(R.id.btnPausar);
         tvEstado = findViewById(R.id.tvEstado);
         tvUltimaCoordenada = findViewById(R.id.tvUltimaCoordenada);
-
         chronometerTiempo = findViewById(R.id.chronometerTiempo);
         tvDistancia = findViewById(R.id.tvDistancia);
 
@@ -98,25 +111,6 @@ public class TrayectoActivity extends AppCompatActivity {
         if (usuario == null) {
             usuario = "Invitado";
         }
-
-        clienteUbicacion =
-                LocationServices.getFusedLocationProviderClient(this);
-        locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY,
-                INTERVALO_MS).setMinUpdateIntervalMillis(INTERVALO_MS / 2).build();
-        locationCallback = new LocationCallback() {
-            @Override
-            public void onLocationResult(@NonNull LocationResult locationResult) {
-                if (pausado) return; // PAUSA: No registrar puntos mientras esté en pausa
-
-                Location ubicacion = locationResult.getLastLocation();
-                if (ubicacion != null) {
-                    actualizarDistancia(ubicacion);
-                    enviarCoordenada(
-                            ubicacion.getLatitude(),
-                            ubicacion.getLongitude());
-                }
-            }
-        };
 
         btnCaptura.setOnClickListener(v -> {
             if (capturando) {
@@ -126,7 +120,6 @@ public class TrayectoActivity extends AppCompatActivity {
             }
         });
 
-        // PAUSA: Acción del botón Pausar / Reanudar
         btnPausar.setOnClickListener(v -> alternarPausa());
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -134,7 +127,7 @@ public class TrayectoActivity extends AppCompatActivity {
             public void handleOnBackPressed() {
                 if (capturando) {
                     Toast.makeText(TrayectoActivity.this,
-                            "Deten la captura antes de salir", Toast.LENGTH_SHORT).show();
+                            "Detén la captura antes de salir", Toast.LENGTH_SHORT).show();
                 } else {
                     setEnabled(false);
                     getOnBackPressedDispatcher().onBackPressed();
@@ -143,47 +136,74 @@ public class TrayectoActivity extends AppCompatActivity {
         });
     }
 
+    @Override
+    protected void onStart() {
+        super.onStart();
+        IntentFilter filter = new IntentFilter(CapturaService.ACTION_ACTUALIZACION_CAPTURA);
+        ContextCompat.registerReceiver(this, capturaReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try {
+            unregisterReceiver(capturaReceiver);
+        } catch (Exception ignored) {}
+    }
+
     private void validarYComenzar() {
         trayecto = etTrayecto.getText().toString().trim();
         if (trayecto.isEmpty()) {
             etTrayecto.setError("Escribe el nombre del trayecto");
             return;
         }
+
+        List<String> permisosFaltantes = new ArrayList<>();
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-                == PackageManager.PERMISSION_GRANTED) {
+                != PackageManager.PERMISSION_GRANTED) {
+            permisosFaltantes.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            permisosFaltantes.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                permisosFaltantes.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+        }
+
+        if (permisosFaltantes.isEmpty()) {
             iniciarCaptura();
         } else {
-            permisosLauncher.launch(new String[]{
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-            });
+            permisosLauncher.launch(permisosFaltantes.toArray(new String[0]));
         }
     }
 
-    @SuppressLint("MissingPermission")
     private void iniciarCaptura() {
-        clienteUbicacion.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper());
+        Intent serviceIntent = new Intent(this, CapturaService.class);
+        serviceIntent.putExtra("usuario", usuario);
+        serviceIntent.putExtra("trayecto", trayecto);
+        ContextCompat.startForegroundService(this, serviceIntent);
 
         capturando = true;
-        pausado = false; // PAUSA
-        tiempoPausado = 0; // PAUSA
-        puntosEnviados = 0;
+        pausado = false;
+        tiempoPausado = 0;
 
-        distanciaTotalMetros = 0f;
-        ultimaUbicacion = null;
         tvDistancia.setText("Distancia: 0 m");
+        tvUltimaCoordenada.setText("Última: Esperando...");
+        tvEstado.setText("Capturando en segundo plano...");
+
         chronometerTiempo.setBase(SystemClock.elapsedRealtime());
         chronometerTiempo.start();
 
         etTrayecto.setEnabled(false);
         btnCaptura.setText("Detener Captura");
-        btnPausar.setEnabled(true); // PAUSA: Activar botón
-        btnPausar.setText("Pausar"); // PAUSA
-        tvEstado.setText("Capturando.. esperando la primera coordenada");
+        btnPausar.setEnabled(true);
+        btnPausar.setText("Pausar");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
-    // PAUSA: Método para pausar o reanudar cronómetro y captura
     private void alternarPausa() {
         if (!capturando) return;
 
@@ -191,80 +211,31 @@ public class TrayectoActivity extends AppCompatActivity {
             tiempoPausado = SystemClock.elapsedRealtime() - chronometerTiempo.getBase();
             chronometerTiempo.stop();
             pausado = true;
-            ultimaUbicacion = null; // Evita sumar salto de distancia al reanudar
             btnPausar.setText("Reanudar");
-            tvEstado.setText("Captura en pausa. Puntos enviados: " + puntosEnviados);
+            tvEstado.setText("Captura en pausa");
         } else {
             chronometerTiempo.setBase(SystemClock.elapsedRealtime() - tiempoPausado);
             chronometerTiempo.start();
             pausado = false;
             btnPausar.setText("Pausar");
-            tvEstado.setText("Capturando... puntos enviados: " + puntosEnviados);
+            tvEstado.setText("Capturando en segundo plano...");
         }
     }
 
     private void detenerCaptura() {
-        clienteUbicacion.removeLocationUpdates(locationCallback);
+        Intent serviceIntent = new Intent(this, CapturaService.class);
+        stopService(serviceIntent);
+
         capturando = false;
-        pausado = false; // PAUSA
+        pausado = false;
 
         chronometerTiempo.stop();
 
         etTrayecto.setEnabled(true);
         btnCaptura.setText("Iniciar Captura");
-        btnPausar.setEnabled(false); // PAUSA: Desactivar botón
-        btnPausar.setText("Pausar"); // PAUSA
-        tvEstado.setText("Captura detenida. Puntos enviados: " + puntosEnviados);
+        btnPausar.setEnabled(false);
+        btnPausar.setText("Pausar");
+        tvEstado.setText("Captura detenida");
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-    }
-
-    private void actualizarDistancia(Location nuevaUbicacion) {
-        if (ultimaUbicacion != null) {
-            float metros = ultimaUbicacion.distanceTo(nuevaUbicacion);
-            if (metros >= 2.0f) {
-                distanciaTotalMetros += metros;
-            }
-        }
-        ultimaUbicacion = nuevaUbicacion;
-
-        if (distanciaTotalMetros < 1000) {
-            tvDistancia.setText(String.format(Locale.US, "Distancia: %.0f m", distanciaTotalMetros));
-        } else {
-            tvDistancia.setText(String.format(Locale.US, "Distancia: %.2f km", distanciaTotalMetros / 1000f));
-        }
-    }
-
-    private void enviarCoordenada(double latitud, double longitud) {
-        tvUltimaCoordenada.setText(String.format(Locale.US, "Última: %.7f, %.7f",
-                latitud, longitud));
-
-        WebApiAdapter.getApiService()
-                .guardarCoordenada(usuario, trayecto, latitud, longitud)
-                .enqueue(new Callback<CoordenadaResponse>() {
-                    @Override
-                    public void onResponse(@NonNull Call<CoordenadaResponse> call,
-                                           @NonNull Response<CoordenadaResponse> response) {
-                        CoordenadaResponse body = response.body();
-                        if (response.isSuccessful() && body != null && body.isGuardado()) {
-                            puntosEnviados++;
-                            tvEstado.setText("Capturando... puntos enviados: " + puntosEnviados);
-                        } else {
-                            tvEstado.setText("El servidor respondió con error (" + response.code() + ")");
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(@NonNull Call<CoordenadaResponse> call, @NonNull Throwable t) {
-                        tvEstado.setText("Sin conexión, se reintentará con la siguiente coordenada");
-                    }
-                });
-    }
-
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        if (capturando) {
-            clienteUbicacion.removeLocationUpdates(locationCallback);
-        }
     }
 }
