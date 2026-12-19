@@ -13,3 +13,24 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+
+# Compilación
+/build
+/app/build
+*.apk
+*.aab
+
+# Claves y configuración local
+local.properties
+
+
+
+
+
+
+
+
